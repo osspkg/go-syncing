@@ -7,95 +7,9 @@ package syncing
 
 import (
 	"iter"
+	"reflect"
 	"sync"
 )
-
-type Map[K comparable, V any] struct {
-	data map[K]V
-	mux  sync.RWMutex
-}
-
-func NewMap[K comparable, V any](size uint) *Map[K, V] {
-	return &Map[K, V]{
-		data: make(map[K]V, size),
-		mux:  sync.RWMutex{},
-	}
-}
-
-func (v *Map[K, V]) Size() int {
-	v.mux.RLock()
-	defer v.mux.RUnlock()
-
-	return len(v.data)
-}
-
-func (v *Map[K, V]) Set(key K, val V) {
-	v.mux.Lock()
-	defer v.mux.Unlock()
-
-	v.data[key] = val
-}
-
-func (v *Map[K, V]) Del(key K) {
-	v.mux.Lock()
-	defer v.mux.Unlock()
-
-	delete(v.data, key)
-}
-
-func (v *Map[K, V]) Get(key K) (val V, ok bool) {
-	v.mux.RLock()
-	defer v.mux.RUnlock()
-
-	val, ok = v.data[key]
-	return
-}
-
-func (v *Map[K, V]) Extract(key K) (val V, ok bool) {
-	v.mux.Lock()
-	defer v.mux.Unlock()
-
-	val, ok = v.data[key]
-	if ok {
-		delete(v.data, key)
-	}
-	return
-}
-
-func (v *Map[K, V]) Keys() []K {
-	v.mux.RLock()
-	defer v.mux.RUnlock()
-
-	tmp := make([]K, 0, len(v.data))
-	for key := range v.data {
-		tmp = append(tmp, key)
-	}
-	return tmp
-}
-
-func (v *Map[K, V]) Reset() {
-	v.mux.Lock()
-	defer v.mux.Unlock()
-
-	for key := range v.data {
-		delete(v.data, key)
-	}
-}
-
-func (v *Map[K, V]) Yield() iter.Seq2[K, V] {
-	keys := v.Keys()
-	return func(yield func(K, V) bool) {
-		for _, key := range keys {
-			if val, ok := v.Get(key); ok {
-				if !yield(key, val) {
-					return
-				}
-			}
-		}
-	}
-}
-
-//-----------------------------------------------------------------------------------------------
 
 type Slice[V any] struct {
 	data []V
@@ -148,6 +62,7 @@ func (v *Slice[V]) Pop() (el V, ok bool) {
 
 	el = v.data[n-1]
 	v.data = v.data[:n-1]
+	ok = true
 
 	return
 }
@@ -192,7 +107,7 @@ func (v *Slice[V]) Index(i int) (V, bool) {
 	v.mux.RLock()
 	defer v.mux.RUnlock()
 
-	if i >= len(v.data) {
+	if i < 0 || i >= len(v.data) {
 		var empty V
 		return empty, false
 	}
@@ -200,23 +115,59 @@ func (v *Slice[V]) Index(i int) (V, bool) {
 	return v.data[i], true
 }
 
+const (
+	maxSliceSetElements = 1 << 20
+	maxSliceSetBytes    = 64 << 20
+)
+
 func (v *Slice[V]) Set(i int, val V) {
+	_ = v.SetChecked(i, val)
+}
+
+func (v *Slice[V]) SetChecked(i int, val V) bool {
 	v.mux.Lock()
 	defer v.mux.Unlock()
 
 	if i < 0 {
-		return
+		return false
 	}
 
-	if i >= len(v.data) {
-		v.data = append(v.data, make([]V, max(0, i-(len(v.data)-1)))...)
+	if i < len(v.data) {
+		v.data[i] = val
+		return true
 	}
 
+	maxLength := uintptr(maxSliceSetElements)
+	elementSize := reflect.TypeFor[V]().Size()
+	if elementSize > 0 {
+		maxByBytes := uintptr(maxSliceSetBytes) / elementSize
+		if maxByBytes < maxLength {
+			maxLength = maxByBytes
+		}
+	}
+	if uintptr(i) >= maxLength {
+		return false
+	}
+
+	needed := i + 1
+	oldLength := len(v.data)
+	if needed > cap(v.data) {
+		data := make([]V, needed)
+		copy(data, v.data)
+		v.data = data
+	} else {
+		v.data = v.data[:needed]
+		clear(v.data[oldLength:])
+	}
 	v.data[i] = val
+	return true
 }
 
 func (v *Slice[V]) Yield() iter.Seq[V] {
+	v.mux.RLock()
 	length := len(v.data)
+	v.mux.RUnlock()
+
 	return func(yield func(V) bool) {
 		for i := 0; i < length; i++ {
 			if val, ok := v.Index(i); ok {

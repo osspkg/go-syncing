@@ -6,11 +6,10 @@
 package syncing
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
-
-	"go.osspkg.com/casecheck"
 )
 
 func TestUnit_Funnel(t *testing.T) {
@@ -54,7 +53,9 @@ func TestUnit_Funnel(t *testing.T) {
 
 	wg.Wait()
 
-	casecheck.Equal(t, []string{"a1", "b1", "a2"}, result.Extract())
+	if got, want := result.Extract(), []string{"a1", "b1", "a2"}; !slices.Equal(got, want) {
+		t.Fatalf("Valve order = %v, want %v", got, want)
+	}
 }
 
 /*

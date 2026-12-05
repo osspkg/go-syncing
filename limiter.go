@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const minLimiterInterval = time.Millisecond
+
 type (
 	limiter struct {
 		count int
@@ -25,6 +27,7 @@ type (
 
 func NewLimiter(ctx context.Context, count int, interval time.Duration) Limiter {
 	count = max(count, 1)
+	interval = max(interval, minLimiterInterval)
 
 	lim := &limiter{
 		count: count,
@@ -53,8 +56,19 @@ func NewLimiter(ctx context.Context, count int, interval time.Duration) Limiter 
 }
 
 func (l *limiter) Tap(ctx context.Context) bool {
+	if l.ctx.Err() != nil || ctx.Err() != nil {
+		return false
+	}
+
 	select {
 	case <-l.ch:
+		if l.ctx.Err() != nil || ctx.Err() != nil {
+			select {
+			case l.ch <- struct{}{}:
+			default:
+			}
+			return false
+		}
 		return true
 	case <-l.ctx.Done():
 		return false

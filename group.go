@@ -74,17 +74,18 @@ func (v *_group) Run(name string, call func(ctx context.Context)) {
 }
 
 func (v *_group) launch(name string, call func(ctx context.Context)) {
+	defer v.wg.Done()
+
 	defer func() {
 		if err := recover(); err != nil {
 			v.mux.RLock()
-			defer v.mux.RUnlock()
+			onPanic := v.onPanic
+			v.mux.RUnlock()
 
-			if v.onPanic != nil {
-				v.onPanic(fmt.Errorf("%s: %v", name, err))
+			if onPanic != nil {
+				onPanic(fmt.Errorf("%s: %v", name, err))
 			}
 		}
-
-		v.wg.Done()
 	}()
 
 	call(v.globalCtx)

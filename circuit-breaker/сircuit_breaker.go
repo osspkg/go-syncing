@@ -8,7 +8,7 @@ package circuitbreaker
 import (
 	"context"
 	"errors"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"go.osspkg.com/syncing"
@@ -26,11 +26,12 @@ const (
 )
 
 type CircuitBreaker struct {
+	stateMux      sync.Mutex
 	state         int32
 	failureCount  int32
 	threshold     int32
-	timeout       int64
-	lastFailure   int64
+	timeout       time.Duration
+	lastFailure   time.Time
 	halfOpenToken int32 // 0 - blocked, 1 - can run 1 call
 	parallel      syncing.Control
 }
@@ -45,7 +46,7 @@ func New(c Config) *CircuitBreaker {
 	return &CircuitBreaker{
 		state:     stateClosed,
 		threshold: max(c.Threshold, 1),
-		timeout:   int64(max(c.Timeout, time.Millisecond)),
+		timeout:   max(c.Timeout, time.Millisecond),
 		parallel:  syncing.NewControl(max(c.MaxParallel, 1)),
 	}
 }
@@ -54,7 +55,7 @@ func (cb *CircuitBreaker) Execute(
 	ctx context.Context,
 	call func(ctx context.Context) error,
 ) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(cb.timeout))
+	ctx, cancel := context.WithTimeout(ctx, cb.timeout)
 	defer cancel()
 
 	if !cb.parallel.Acquire(ctx) {
@@ -65,56 +66,81 @@ func (cb *CircuitBreaker) Execute(
 	}
 	defer cb.parallel.Release()
 
-	now := time.Now().UnixNano()
-	state := atomic.LoadInt32(&cb.state)
-
-	// -------------------   Open → HalfOpen ?   -------------------
-	if state == stateOpen {
-		last := atomic.LoadInt64(&cb.lastFailure)
-		if now-last < cb.timeout {
-			return ErrCircuitOpen
-		}
-
-		if atomic.CompareAndSwapInt32(&cb.state, stateOpen, stateHalfOpen) {
-			atomic.StoreInt32(&cb.halfOpenToken, 1) // даём токен
-			state = stateHalfOpen
-		} else {
-			state = atomic.LoadInt32(&cb.state)
-		}
-	}
-
-	// -------------------   HalfOpen   -------------------
-	if state == stateHalfOpen {
-		if !atomic.CompareAndSwapInt32(&cb.halfOpenToken, 1, 0) {
-			return ErrCircuitOpen
-		}
-
-		if err := call(ctx); err != nil {
-			atomic.StoreInt64(&cb.lastFailure, now)
-			atomic.StoreInt32(&cb.state, stateOpen)
-			return err
-		}
-
-		atomic.StoreInt32(&cb.failureCount, 0)
-		atomic.StoreInt32(&cb.state, stateClosed)
-
-		return nil
-	}
-
-	// -------------------   Closed   -------------------
-
-	if err := call(ctx); err != nil {
-		newCount := atomic.AddInt32(&cb.failureCount, 1)
-		if newCount >= cb.threshold &&
-			atomic.CompareAndSwapInt32(&cb.state, stateClosed, stateOpen) {
-
-			atomic.StoreInt64(&cb.lastFailure, now)
-		}
-
+	halfOpen, err := cb.beginCall()
+	if err != nil {
 		return err
 	}
 
-	atomic.StoreInt32(&cb.failureCount, 0)
+	callErr := func() error {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				cb.finishCall(halfOpen, false)
+				panic(recovered)
+			}
+		}()
 
-	return nil
+		return call(ctx)
+	}()
+
+	cb.finishCall(halfOpen, callErr == nil)
+	return callErr
+}
+
+func (cb *CircuitBreaker) beginCall() (halfOpen bool, err error) {
+	cb.stateMux.Lock()
+	defer cb.stateMux.Unlock()
+
+	if cb.state == stateOpen {
+		if time.Since(cb.lastFailure) < cb.timeout {
+			return false, ErrCircuitOpen
+		}
+
+		cb.state = stateHalfOpen
+		cb.halfOpenToken = 1
+	}
+
+	if cb.state == stateHalfOpen {
+		if cb.halfOpenToken != 1 {
+			return false, ErrCircuitOpen
+		}
+		cb.halfOpenToken = 0
+		return true, nil
+	}
+
+	return false, nil
+}
+
+func (cb *CircuitBreaker) finishCall(halfOpen, success bool) {
+	cb.stateMux.Lock()
+	defer cb.stateMux.Unlock()
+
+	if halfOpen {
+		cb.halfOpenToken = 0
+		if success {
+			cb.failureCount = 0
+			cb.state = stateClosed
+			return
+		}
+
+		cb.lastFailure = time.Now()
+		cb.state = stateOpen
+		return
+	}
+
+	if cb.state != stateClosed {
+		return
+	}
+
+	if success {
+		cb.failureCount = 0
+		return
+	}
+
+	if cb.failureCount < cb.threshold {
+		cb.failureCount++
+	}
+	if cb.failureCount >= cb.threshold {
+		cb.lastFailure = time.Now()
+		cb.state = stateOpen
+	}
 }

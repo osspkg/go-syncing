@@ -165,3 +165,73 @@ func TestUnit_Limiter_RefillDoesNotExceedCapacity(t *testing.T) {
 		t.Error("no more than count tokens should be available")
 	}
 }
+
+func TestUnit_Limiter_TapCancellationRaces(t *testing.T) {
+	t.Run("global context cancellation while waiting", func(t *testing.T) {
+		baseCtx, cancel := context.WithCancel(context.Background())
+		lim := &limiter{
+			count: 1,
+			ch:    make(chan struct{}, 1),
+			ctx:   cancelWhenDoneIsRead{Context: baseCtx, cancel: cancel},
+		}
+		if lim.Tap(context.Background()) {
+			t.Fatal("Tap succeeded after global context cancellation")
+		}
+	})
+
+	t.Run("return consumed token when tap context cancels", func(t *testing.T) {
+		for _, refillBeforeReturn := range []bool{false, true} {
+			name := "restore into empty channel"
+			if refillBeforeReturn {
+				name = "channel filled before restoration"
+			}
+			t.Run(name, func(t *testing.T) {
+				baseCtx, cancel := context.WithCancel(context.Background())
+				lim := &limiter{count: 1, ch: make(chan struct{}, 1), ctx: context.Background()}
+				lim.ch <- struct{}{}
+				tapCtx := &cancelOnSecondErr{
+					Context: baseCtx,
+					cancel:  cancel,
+				}
+				if refillBeforeReturn {
+					tapCtx.onCancel = func() { lim.ch <- struct{}{} }
+				}
+				if lim.Tap(tapCtx) {
+					t.Fatal("Tap succeeded after its context was cancelled")
+				}
+				if got := len(lim.ch); got != 1 {
+					t.Fatalf("available token count after cancellation = %d, want 1", got)
+				}
+			})
+		}
+	})
+}
+
+type cancelWhenDoneIsRead struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelWhenDoneIsRead) Done() <-chan struct{} {
+	c.cancel()
+	return c.Context.Done()
+}
+
+type cancelOnSecondErr struct {
+	context.Context
+	cancel   context.CancelFunc
+	errCalls int
+	onCancel func()
+}
+
+func (c *cancelOnSecondErr) Err() error {
+	c.errCalls++
+	if c.errCalls == 2 {
+		if c.onCancel != nil {
+			c.onCancel()
+		}
+		c.cancel()
+		return context.Canceled
+	}
+	return nil
+}

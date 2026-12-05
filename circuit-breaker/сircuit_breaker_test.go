@@ -240,6 +240,85 @@ func TestUnit_Execute_ZeroConfigValues(t *testing.T) {
 	}
 }
 
+func TestUnit_Execute_LimitParallelCall(t *testing.T) {
+	cb := New(Config{})
+	cb.parallel = rejectingControl{}
+
+	err := cb.Execute(context.Background(), okFn)
+	if !errors.Is(err, ErrLimitParallelCall) {
+		t.Fatalf("Execute() error = %v, want %v", err, ErrLimitParallelCall)
+	}
+}
+
+func TestUnit_Execute_CallbackPanicOpensCircuit(t *testing.T) {
+	cb := New(Config{MaxParallel: 1, Threshold: 1, Timeout: time.Second})
+	panicValue := errors.New("callback panic")
+
+	func() {
+		defer func() {
+			if got := recover(); got != panicValue {
+				t.Fatalf("Execute panic = %v, want %v", got, panicValue)
+			}
+		}()
+		_ = cb.Execute(context.Background(), func(context.Context) error { panic(panicValue) })
+	}()
+
+	if err := cb.Execute(context.Background(), okFn); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("Execute() after callback panic = %v, want %v", err, ErrCircuitOpen)
+	}
+}
+
+func TestUnit_Execute_HalfOpenCallbackPanicReopensCircuit(t *testing.T) {
+	cb := New(Config{MaxParallel: 1, Threshold: 1, Timeout: time.Second})
+	cb.state = stateOpen
+	cb.lastFailure = time.Now().Add(-2 * time.Second)
+	panicValue := errors.New("half-open callback panic")
+
+	func() {
+		defer func() {
+			if got := recover(); got != panicValue {
+				t.Fatalf("Execute panic = %v, want %v", got, panicValue)
+			}
+		}()
+		_ = cb.Execute(context.Background(), func(context.Context) error { panic(panicValue) })
+	}()
+
+	if cb.state != stateOpen || cb.halfOpenToken != 0 {
+		t.Fatalf("state after half-open panic = (%d, token %d), want open and no token", cb.state, cb.halfOpenToken)
+	}
+}
+
+func TestUnit_Execute_InFlightCallFinishesAfterCircuitOpens(t *testing.T) {
+	cb := New(Config{MaxParallel: 2, Threshold: 1, Timeout: time.Second})
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	callDone := make(chan error, 1)
+
+	go func() {
+		callDone <- cb.Execute(context.Background(), func(context.Context) error {
+			close(started)
+			<-finish
+			return nil
+		})
+	}()
+	<-started
+	if err := cb.Execute(context.Background(), failFn("open circuit")); err == nil {
+		t.Fatal("expected the second call to fail")
+	}
+	close(finish)
+	if err := <-callDone; err != nil {
+		t.Fatalf("in-flight call returned %v, want nil", err)
+	}
+	if err := cb.Execute(context.Background(), okFn); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("Execute() after in-flight completion = %v, want %v", err, ErrCircuitOpen)
+	}
+}
+
+type rejectingControl struct{}
+
+func (rejectingControl) Acquire(context.Context) bool { return false }
+func (rejectingControl) Release()                     {}
+
 // Вспомогательные функции
 
 func okFn(ctx context.Context) error {

@@ -65,17 +65,18 @@ func (l *funnel[T]) Valve(name T, call func()) {
 	l.global.Unlock()
 
 	nl.Lock()
+	defer func() {
+		nl.Dec()
+		nl.Unlock()
+
+		if nl.Count() <= 0 {
+			l.global.Lock()
+			if nl.Count() <= 0 && l.locks[name] == nl {
+				delete(l.locks, name)
+			}
+			l.global.Unlock()
+		}
+	}()
 
 	call()
-
-	nl.Dec()
-	nl.Unlock()
-
-	if nl.Count() <= 0 {
-		l.global.Lock()
-		if nl.Count() <= 0 {
-			delete(l.locks, name)
-		}
-		l.global.Unlock()
-	}
 }
